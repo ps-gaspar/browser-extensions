@@ -15,7 +15,7 @@ Ultra-lightweight, zero-overhead image zoomer, panner, and automatic `name=orig`
 | **Scroll Wheel / Trackpad Pinch** (in photo lightbox) | Smooth cursor-centered zoom (`1x` – `20x`) + seamless `name=orig` upgrade. |
 | **Left-Click & Drag** (when zoomed) | GPU-accelerated panning without accidentally closing the lightbox on release. |
 | **Double-Click** (in photo lightbox) | Smart zoom: scales ultra-tall narrow screenshots to readable width (`1:1` or `85%` stage width), or `2.5x` cursor-centered on standard photos. Double-click again to reset. |
-| **Floating Toolbar** (top-center of media stage) | X-native glass pill with Zoom Out (`−`), Percentage / `ORIG` Reset, Zoom In (`+`), Rotate 90° (`↻`), and Open `ORIG` in new tab (`↗`). |
+| **Bottom-Bar Controls** (right side of X's action bar) | Sleek `32px` pill aligned with X's Reply/Retweet/Like/Share bar — Zoom Out (`−`), Percentage / `ORIG` Reset, Zoom In (`+`), Rotate 90° (`↻`), and Open `ORIG` in new tab (`↗`). |
 | **`+` / `-` / `R`** | Zoom in, zoom out, or rotate 90° clockwise. |
 | **Alt + Left-Click** (timeline or lightbox) | Opens the `name=orig` full-resolution photo directly in a new tab. |
 | **Middle-Click** (in photo lightbox) | Opens the `name=orig` full-resolution photo directly in a new tab. |

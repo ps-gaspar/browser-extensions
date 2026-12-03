@@ -4,7 +4,6 @@
   const MIN_SCALE = 1;
   const MAX_SCALE = 20;
   const DRAG_THRESHOLD_PX = 4;
-  const TOOLBAR_HIDE_DELAY_MS = 1800;
   const TALL_ASPECT_RATIO = 2;
 
   // Active photo session state
@@ -23,12 +22,12 @@
   let activeTargetEl = null; // Photo wrapper or <img>
   let activeBgEl = null; // X's sibling CSS background-image div
   let activeStageEl = null; // Media stage viewport (clipped cleanly before comments sidebar)
+  let activeBottomBarEl = null; // X's 48px bottom action bar below the media stage
   let activePath = '';
   let rafId = 0;
   let transitionTimer = 0;
-  let toolbarHideTimer = 0;
   let didDragResetTimer = 0;
-  let isHoveringToolbar = false;
+  let modalOpenCheckTimer = 0;
 
   // Stores original inline styles for every modified element so reset is 100% clean
   const savedStyles = new Map();
@@ -45,6 +44,7 @@
   let btnOpenOrig = null;
   let toolbarHoverImg = null;
   let toolbarHoverStage = null;
+  let toolbarHoverBottomBar = null;
 
   function clamp(value, min, max) {
     return Math.min(max, Math.max(min, value));
@@ -238,11 +238,11 @@
     return false;
   }
 
-  function hasBottomBarSibling(el) {
+  function findBottomBarSibling(el) {
     const parent = el.parentElement;
-    if (!parent || parent.children.length < 2) return false;
+    if (!parent || parent.children.length < 2) return null;
     const rect = el.getBoundingClientRect();
-    if (rect.height < window.innerHeight * 0.5) return false;
+    if (rect.height < window.innerHeight * 0.5) return null;
 
     for (const sib of parent.children) {
       if (sib === el) continue;
@@ -253,18 +253,18 @@
         sr.width >= rect.width * 0.4 &&
         sr.top >= rect.bottom - 8
       ) {
-        return true;
+        return sib;
       }
     }
-    return false;
+    return null;
   }
 
   /**
-   * Finds the media viewport container inside X's /photo/ modal so zoomed images
-   * break out of tight aspect-ratio wrappers while staying cleanly clipped
-   * inside the media stage (never bleeding over the comments sidebar or action bar).
+   * Finds the media viewport container and its companion bottom action bar
+   * inside X's /photo/ modal so zoomed images stay cleanly clipped inside the
+   * media stage and controls sit naturally in X's bottom bar.
    */
-  function findMediaStage(targetEl) {
+  function findMediaLayout(targetEl) {
     const dialog = targetEl.closest('[role="dialog"], [aria-modal="true"]');
     let el = targetEl.parentElement;
     let prevLargeEl = null;
@@ -273,18 +273,16 @@
     while (el && el !== document.body && el !== document.documentElement && depth < 14) {
       const rect = el.getBoundingClientRect();
 
-      // If this container has the bottom action bar as its sibling below, it is the exact photo viewport
-      if (hasBottomBarSibling(el)) {
-        return el;
+      const bottomBar = findBottomBarSibling(el);
+      if (bottomBar) {
+        return { stageEl: el, bottomBarEl: bottomBar };
       }
 
-      // If this container sits to the left of the comments sidebar, return the photo viewport inside it
-      // (or this container itself if no inner full-stage viewport was seen)
       if (hasRightSidebarSibling(el)) {
-        return prevLargeEl || el;
+        const stageEl = prevLargeEl || el;
+        return { stageEl, bottomBarEl: findBottomBarSibling(stageEl) };
       }
 
-      // Track the first ancestor that spans the full media stage
       if (
         !prevLargeEl &&
         rect.width >= window.innerWidth * 0.45 &&
@@ -294,14 +292,16 @@
       }
 
       if (el === dialog) {
-        return prevLargeEl || el;
+        const stageEl = prevLargeEl || el;
+        return { stageEl, bottomBarEl: findBottomBarSibling(stageEl) };
       }
 
       el = el.parentElement;
       depth += 1;
     }
 
-    return prevLargeEl || dialog || targetEl.parentElement;
+    const stageEl = prevLargeEl || dialog || targetEl.parentElement;
+    return { stageEl, bottomBarEl: stageEl ? findBottomBarSibling(stageEl) : null };
   }
 
   function saveInlineStyle(el, props) {
@@ -458,9 +458,9 @@
       display: 'inline-flex',
       alignItems: 'center',
       justifyContent: 'center',
-      height: '28px',
-      minWidth: '28px',
-      padding: '0 6px',
+      height: '26px',
+      minWidth: '26px',
+      padding: '0 5px',
       borderRadius: '9999px',
       color: '#eff3f4',
       cursor: 'pointer',
@@ -468,6 +468,7 @@
       fontWeight: '600',
       lineHeight: '1',
       fontVariantNumeric: 'tabular-nums',
+      whiteSpace: 'nowrap',
       transition: 'background-color 120ms ease, opacity 120ms ease'
     });
 
@@ -505,33 +506,31 @@
     toolbarRoot.id = 'x-photo-zoom-toolbar';
     Object.assign(toolbarRoot.style, {
       position: 'fixed',
-      top: '12px',
-      left: '50%',
-      transform: 'translateX(-50%) translateY(-4px)',
+      bottom: '8px',
+      right: '16px',
       zIndex: '2147483647',
       display: 'inline-flex',
       alignItems: 'center',
       gap: '2px',
-      height: '36px',
+      height: '32px',
       padding: '0 6px',
       borderRadius: '9999px',
-      background: 'rgba(15, 20, 25, 0.78)',
+      background: 'rgba(15, 20, 25, 0.72)',
       backdropFilter: 'blur(8px)',
       WebkitBackdropFilter: 'blur(8px)',
       border: '1px solid rgba(255, 255, 255, 0.12)',
-      boxShadow: '0 2px 12px rgba(0, 0, 0, 0.35)',
       color: '#eff3f4',
       fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
       opacity: '0',
       pointerEvents: 'none',
-      transition: 'opacity 150ms ease, transform 150ms ease',
+      transition: 'opacity 140ms ease',
       userSelect: 'none'
     });
 
     btnZoomOut = createToolbarButton('Zoom out (-)', createSvgIcon('M5 12h14'));
     btnZoomReset = createToolbarButton('Reset zoom & rotation (0)', '100%');
-    btnZoomReset.style.padding = '0 8px';
-    btnZoomReset.style.minWidth = '54px';
+    btnZoomReset.style.padding = '0 7px';
+    btnZoomReset.style.minWidth = '46px';
     btnZoomIn = createToolbarButton('Zoom in (+)', createSvgIcon('M12 5v14M5 12h14'));
     btnRotate = createToolbarButton(
       'Rotate 90\u00b0 (R)',
@@ -577,16 +576,6 @@
       }
     });
 
-    toolbarRoot.addEventListener('mouseenter', () => {
-      isHoveringToolbar = true;
-      clearTimeout(toolbarHideTimer);
-    });
-
-    toolbarRoot.addEventListener('mouseleave', () => {
-      isHoveringToolbar = false;
-      scheduleToolbarHide();
-    });
-
     toolbarRoot.append(
       btnZoomOut,
       btnZoomReset,
@@ -599,48 +588,72 @@
     document.body.appendChild(toolbarRoot);
   }
 
-  function positionToolbar(stageEl) {
+  function positionToolbar(stageEl, bottomBarEl) {
     if (!toolbarRoot) return;
-    if (stageEl && stageEl.isConnected) {
-      const r = stageEl.getBoundingClientRect();
-      if (r.width > 120 && r.height > 120) {
-        const centerX = r.left + r.width / 2;
-        const topY = Math.max(12, r.top + 12);
-        toolbarRoot.style.left = `${centerX.toFixed(1)}px`;
-        toolbarRoot.style.top = `${topY.toFixed(1)}px`;
+
+    // Preferred: vertically centered on the right side of X's bottom action bar
+    // (zero overlap with the photo, aligned cleanly with Reply/Retweet/Like/Share)
+    if (bottomBarEl && bottomBarEl.isConnected) {
+      const barRect = bottomBarEl.getBoundingClientRect();
+      if (barRect.width > 160 && barRect.height >= 28) {
+        const rightInset = Math.max(12, window.innerWidth - barRect.right + 12);
+        const toolbarW = toolbarRoot.offsetWidth || 190;
+        const actionGroup = bottomBarEl.querySelector('[role="group"]');
+        const groupRect = actionGroup ? actionGroup.getBoundingClientRect() : null;
+        const availableRight = groupRect ? barRect.right - groupRect.right : barRect.width;
+
+        toolbarRoot.style.left = 'auto';
+        toolbarRoot.style.right = `${rightInset.toFixed(1)}px`;
+
+        if (availableRight >= toolbarW + 16) {
+          const topY = barRect.top + (barRect.height - 32) / 2;
+          toolbarRoot.style.top = `${topY.toFixed(1)}px`;
+          toolbarRoot.style.bottom = 'auto';
+        } else {
+          // Very narrow viewport fallback: sit cleanly right above the bottom bar
+          const bottomY = Math.max(8, window.innerHeight - barRect.top + 8);
+          toolbarRoot.style.top = 'auto';
+          toolbarRoot.style.bottom = `${bottomY.toFixed(1)}px`;
+        }
         return;
       }
     }
-    toolbarRoot.style.left = '50%';
-    toolbarRoot.style.top = '12px';
+
+    if (stageEl && stageEl.isConnected) {
+      const r = stageEl.getBoundingClientRect();
+      if (r.width > 120 && r.height > 120) {
+        const rightInset = Math.max(12, window.innerWidth - r.right + 12);
+        const bottomInset = Math.max(12, window.innerHeight - r.bottom + 12);
+        toolbarRoot.style.left = 'auto';
+        toolbarRoot.style.top = 'auto';
+        toolbarRoot.style.right = `${rightInset.toFixed(1)}px`;
+        toolbarRoot.style.bottom = `${bottomInset.toFixed(1)}px`;
+        return;
+      }
+    }
+
+    toolbarRoot.style.left = 'auto';
+    toolbarRoot.style.top = 'auto';
+    toolbarRoot.style.right = '16px';
+    toolbarRoot.style.bottom = '8px';
   }
 
   function hideToolbar() {
     if (!toolbarRoot) return;
-    clearTimeout(toolbarHideTimer);
     toolbarRoot.style.opacity = '0';
-    toolbarRoot.style.transform = 'translateX(-50%) translateY(-4px)';
     toolbarRoot.style.pointerEvents = 'none';
-  }
-
-  function scheduleToolbarHide() {
-    clearTimeout(toolbarHideTimer);
-    const img = activeImg || toolbarHoverImg;
-    const status = img ? origStatus.get(img) : null;
-    if (isHoveringToolbar || status === 'loading') return;
-    toolbarHideTimer = setTimeout(hideToolbar, TOOLBAR_HIDE_DELAY_MS);
   }
 
   function updateToolbar() {
     const img = activeImg || toolbarHoverImg;
     const stage = activeStageEl || toolbarHoverStage;
+    const bottomBar = activeBottomBarEl || toolbarHoverBottomBar;
     if (!img || !img.isConnected) {
       hideToolbar();
       return;
     }
 
     ensureToolbar();
-    positionToolbar(stage);
 
     const pct = Math.round(scale * 100);
     const status = origStatus.get(img);
@@ -656,11 +669,9 @@
     btnZoomOut.style.opacity = scale <= MIN_SCALE ? '0.4' : '1';
     btnZoomIn.style.opacity = scale >= MAX_SCALE ? '0.4' : '1';
 
+    positionToolbar(stage, bottomBar);
     toolbarRoot.style.opacity = '1';
-    toolbarRoot.style.transform = 'translateX(-50%) translateY(0)';
     toolbarRoot.style.pointerEvents = 'auto';
-
-    scheduleToolbarHide();
   }
 
   function flushTransform(animate = false) {
@@ -708,8 +719,9 @@
 
   function activateImage(img) {
     if (activeImg === img && activeTargetEl && activeImg.isConnected) {
-      // Re-resolve stage in case the user toggled X's >> comments sidebar
-      activeStageEl = findMediaStage(activeTargetEl);
+      const layout = findMediaLayout(activeTargetEl);
+      activeStageEl = layout.stageEl;
+      activeBottomBarEl = layout.bottomBarEl;
       return;
     }
     if (activeImg) {
@@ -718,7 +730,9 @@
     activeImg = img;
     activeBgEl = findBackgroundSibling(img);
     activeTargetEl = resolveTransformTarget(img, activeBgEl);
-    activeStageEl = findMediaStage(activeTargetEl);
+    const layout = findMediaLayout(activeTargetEl);
+    activeStageEl = layout.stageEl;
+    activeBottomBarEl = layout.bottomBarEl;
     activePath = location.pathname;
   }
 
@@ -790,6 +804,7 @@
     activeTargetEl = null;
     activeBgEl = null;
     activeStageEl = null;
+    activeBottomBarEl = null;
     activePath = '';
 
     if (toolbarHoverImg && toolbarHoverImg.isConnected && location.pathname.includes('/photo/')) {
@@ -797,6 +812,7 @@
     } else {
       toolbarHoverImg = null;
       toolbarHoverStage = null;
+      toolbarHoverBottomBar = null;
       hideToolbar();
     }
   }
@@ -808,8 +824,26 @@
     if (toolbarHoverImg && (!toolbarHoverImg.isConnected || !location.pathname.includes('/photo/'))) {
       toolbarHoverImg = null;
       toolbarHoverStage = null;
+      toolbarHoverBottomBar = null;
       if (!activeImg) hideToolbar();
     }
+  }
+
+  function syncToolbarForOpenModal() {
+    if (!location.pathname.includes('/photo/')) {
+      checkActiveStateIntegrity();
+      return;
+    }
+    const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+    if (!dialog) return;
+    const img = dialog.querySelector('img[src*="pbs.twimg.com/media/"]');
+    if (!img) return;
+    toolbarHoverImg = img;
+    const bg = findBackgroundSibling(img);
+    const layout = findMediaLayout(resolveTransformTarget(img, bg));
+    toolbarHoverStage = layout.stageEl;
+    toolbarHoverBottomBar = layout.bottomBarEl;
+    updateToolbar();
   }
 
   function normalizeWheelDeltaY(e) {
@@ -985,11 +1019,12 @@
         return;
       }
 
-      // Gently surface the X-native toolbar when moving pointer inside a /photo/ modal
+      // Surface the bottom-bar controls when inside a /photo/ modal
       if (!location.pathname.includes('/photo/')) {
         if (toolbarHoverImg) {
           toolbarHoverImg = null;
           toolbarHoverStage = null;
+          toolbarHoverBottomBar = null;
           if (!activeImg) hideToolbar();
         }
         return;
@@ -1003,7 +1038,9 @@
       toolbarHoverImg = img;
       const bg = findBackgroundSibling(img);
       const targetEl = resolveTransformTarget(img, bg);
-      toolbarHoverStage = findMediaStage(targetEl);
+      const layout = findMediaLayout(targetEl);
+      toolbarHoverStage = layout.stageEl;
+      toolbarHoverBottomBar = layout.bottomBarEl;
       updateToolbar();
     },
     { passive: true, capture: true }
@@ -1055,6 +1092,12 @@
         }
       }
 
+      // If user clicks a timeline photo to open the modal, show the bottom-bar controls once rendered
+      if (!location.pathname.includes('/photo/') && findPhotoImgFromTarget(e.target)) {
+        clearTimeout(modalOpenCheckTimer);
+        modalOpenCheckTimer = setTimeout(syncToolbarForOpenModal, 140);
+      }
+
       // If user clicks X's carousel arrows, close button, or >> sidebar toggle
       if (activeImg || toolbarHoverImg) {
         const clickedButton =
@@ -1062,17 +1105,19 @@
           Boolean(e.target.closest('button, [role="button"]'));
 
         if (clickedButton) {
-          // One-shot frame check: if modal closed or slide changed, reset;
-          // if user clicked >> (collapse/expand sidebar), re-anchor toolbar cleanly
           requestAnimationFrame(() => {
             checkActiveStateIntegrity();
             if (activeImg && activeTargetEl) {
-              activeStageEl = findMediaStage(activeTargetEl);
+              const layout = findMediaLayout(activeTargetEl);
+              activeStageEl = layout.stageEl;
+              activeBottomBarEl = layout.bottomBarEl;
               ensureStageClipping(activeTargetEl, activeStageEl);
               updateToolbar();
             } else if (toolbarHoverImg && toolbarHoverImg.isConnected) {
               const bg = findBackgroundSibling(toolbarHoverImg);
-              toolbarHoverStage = findMediaStage(resolveTransformTarget(toolbarHoverImg, bg));
+              const layout = findMediaLayout(resolveTransformTarget(toolbarHoverImg, bg));
+              toolbarHoverStage = layout.stageEl;
+              toolbarHoverBottomBar = layout.bottomBarEl;
               updateToolbar();
             }
           });
@@ -1147,10 +1192,21 @@
   window.addEventListener('resize', () => {
     checkActiveStateIntegrity();
     if (activeImg && activeTargetEl) {
-      activeStageEl = findMediaStage(activeTargetEl);
-      positionToolbar(activeStageEl);
-    } else if (toolbarHoverStage) {
-      positionToolbar(toolbarHoverStage);
+      const layout = findMediaLayout(activeTargetEl);
+      activeStageEl = layout.stageEl;
+      activeBottomBarEl = layout.bottomBarEl;
+      positionToolbar(activeStageEl, activeBottomBarEl);
+    } else if (toolbarHoverImg && toolbarHoverImg.isConnected) {
+      const bg = findBackgroundSibling(toolbarHoverImg);
+      const layout = findMediaLayout(resolveTransformTarget(toolbarHoverImg, bg));
+      toolbarHoverStage = layout.stageEl;
+      toolbarHoverBottomBar = layout.bottomBarEl;
+      positionToolbar(toolbarHoverStage, toolbarHoverBottomBar);
     }
   });
+
+  // If the user directly navigated to or refreshed a /photo/ URL, surface the bottom-bar controls
+  if (location.pathname.includes('/photo/')) {
+    setTimeout(syncToolbarForOpenModal, 250);
+  }
 })();
