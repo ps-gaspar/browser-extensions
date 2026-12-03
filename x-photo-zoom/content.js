@@ -109,14 +109,14 @@
 
     const parent = target.parentElement;
     if (parent) {
-      const siblingImg = parent.querySelector('img[src*="pbs.twimg.com/media/"]');
-      if (siblingImg) return siblingImg;
+      const siblingImgs = parent.querySelectorAll('img[src*="pbs.twimg.com/media/"]');
+      if (siblingImgs.length === 1) return siblingImgs[0];
     }
 
     const photoContainer = target.closest('[data-testid="tweetPhoto"]');
     if (photoContainer) {
-      const img = photoContainer.querySelector('img[src*="pbs.twimg.com/media/"]');
-      if (img) return img;
+      const imgs = photoContainer.querySelectorAll('img[src*="pbs.twimg.com/media/"]');
+      if (imgs.length === 1) return imgs[0];
     }
 
     return null;
@@ -150,17 +150,55 @@
     return visW * visH;
   }
 
+  function getPhotoSlideIndex() {
+    const match = location.pathname.match(/\/photo\/(\d+)/);
+    return match ? Math.max(0, parseInt(match[1], 10) - 1) : -1;
+  }
+
+  function isSlideVisiblyRendered(img, dialog) {
+    if (!img || !img.isConnected) return false;
+    if (getVisibleArea(img) === 0) return false;
+
+    const imgStyle = getComputedStyle(img);
+    if (imgStyle.display === 'none' || imgStyle.visibility === 'hidden') return false;
+
+    let el = img.parentElement;
+    while (el && el !== dialog && el !== document.body) {
+      if (el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) {
+        return false;
+      }
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) {
+        return false;
+      }
+      el = el.parentElement;
+    }
+    return true;
+  }
+
   function findVisibleModalImage(dialog) {
     const scope = dialog || document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
-    const candidates = scope.querySelectorAll('img[src*="pbs.twimg.com/media/"]');
-    if (candidates.length === 0) return null;
+    const allCandidates = Array.from(scope.querySelectorAll('img[src*="pbs.twimg.com/media/"]')).filter(
+      (img) => !isInsideCommentsSidebar(img)
+    );
+    if (allCandidates.length === 0) return null;
 
+    const visible = allCandidates.filter((img) => isSlideVisiblyRendered(img, scope));
+    if (visible.length === 1) return visible[0];
+
+    // If multiple slides report visible (e.g. stacked or adjacent carousel peek),
+    // match the /photo/N index from X's URL first.
+    const slideIdx = getPhotoSlideIndex();
+    if (slideIdx >= 0 && slideIdx < allCandidates.length) {
+      const indexed = allCandidates[slideIdx];
+      if (visible.includes(indexed)) return indexed;
+    }
+
+    const pool = visible.length > 0 ? visible : allCandidates;
     let bestImg = null;
     let bestScore = 0;
 
-    for (const img of candidates) {
-      // Never pick reply/quote thumbnails from the comments sidebar
-      if (isInsideCommentsSidebar(img)) continue;
+    for (const img of pool) {
       const area = getVisibleArea(img);
       if (area > bestScore) {
         bestScore = area;
@@ -171,7 +209,20 @@
     return bestImg;
   }
 
-  function getModalImage(target, allowControls = false) {
+  function findImageAtPoint(clientX, clientY, dialog) {
+    if (typeof clientX !== 'number' || typeof clientY !== 'number') return null;
+    const stack = document.elementsFromPoint(clientX, clientY);
+    for (const el of stack) {
+      if (toolbarRoot && toolbarRoot.contains(el)) continue;
+      if (isInsideCommentsSidebar(el)) return null;
+      if (el.tagName === 'IMG' && isMediaUrl(el.currentSrc || el.src)) {
+        if (isSlideVisiblyRendered(el, dialog)) return el;
+      }
+    }
+    return null;
+  }
+
+  function getModalImage(target, clientX, clientY) {
     if (!(target instanceof Element)) return null;
 
     const dialog = target.closest('[role="dialog"], [aria-modal="true"]');
@@ -182,7 +233,7 @@
       return getCurrentModalImage();
     }
 
-    if (!allowControls && target.closest('button, [role="button"], a[href], input, textarea')) {
+    if (target.closest('button, [role="button"], a[href], input, textarea')) {
       return null;
     }
 
@@ -191,8 +242,11 @@
       return null;
     }
 
+    const atPoint = findImageAtPoint(clientX, clientY, dialog);
+    if (atPoint) return atPoint;
+
     const direct = findPhotoImgFromTarget(target);
-    if (direct && !isInsideCommentsSidebar(direct) && getVisibleArea(direct) > 0) {
+    if (direct && !isInsideCommentsSidebar(direct) && isSlideVisiblyRendered(direct, dialog)) {
       return direct;
     }
 
@@ -205,8 +259,8 @@
       const { stageEl } = findMediaLayout(resolveTransformTarget(visibleImg, bg));
       if (stageEl && stageEl.isConnected) {
         const sr = stageEl.getBoundingClientRect();
-        const tr = target.getBoundingClientRect();
-        if (sr.width > 100 && sr.right > 50 && !stageEl.contains(target) && tr.left >= sr.right - 4) {
+        const px = typeof clientX === 'number' ? clientX : target.getBoundingClientRect().left;
+        if (sr.width > 100 && sr.right > 50 && px >= sr.right - 4) {
           return null;
         }
       }
@@ -216,24 +270,17 @@
   }
 
   function getCurrentModalImage() {
+    const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
     if (
       activeImg &&
       activeImg.isConnected &&
       (!activePath || location.pathname === activePath) &&
-      getVisibleArea(activeImg) > 0
+      isSlideVisiblyRendered(activeImg, dialog)
     ) {
       return activeImg;
     }
-    if (
-      toolbarHoverImg &&
-      toolbarHoverImg.isConnected &&
-      location.pathname.includes('/photo/') &&
-      getVisibleArea(toolbarHoverImg) > 0
-    ) {
-      return toolbarHoverImg;
-    }
     if (!location.pathname.includes('/photo/')) return null;
-    return findVisibleModalImage();
+    return findVisibleModalImage(dialog);
   }
 
   function findBackgroundSibling(img) {
@@ -314,17 +361,26 @@
     let lastLargeEl = null;
     let depth = 0;
 
-    while (el && el !== document.body && el !== document.documentElement && depth < 14) {
+    while (el && el !== document.body && el !== document.documentElement && depth < 16) {
       const rect = el.getBoundingClientRect();
 
       const bottomBar = findBottomBarSibling(el);
       if (bottomBar) {
-        return { stageEl: el, bottomBarEl: bottomBar };
+        // Only clip at `el` if it spans the full width of the media column;
+        // if `el` is tightly sized to a narrow image, clip at `el.parentElement`
+        // (the full-width media pane) so the zoomed image fills the entire preview pane.
+        const parent = el.parentElement;
+        const parentRect = parent ? parent.getBoundingClientRect() : rect;
+        const stageEl = rect.width >= parentRect.width - 16 ? el : parent || el;
+        return { stageEl, bottomBarEl: bottomBar };
       }
 
       if (hasRightSidebarSibling(el)) {
-        const stageEl = lastLargeEl || el;
-        return { stageEl, bottomBarEl: findBottomBarSibling(stageEl) };
+        const bottomBarInside = Array.from(el.children).find((child) => {
+          const sr = child.getBoundingClientRect();
+          return sr.height >= 28 && sr.height <= 100 && sr.width >= rect.width * 0.4;
+        }) || null;
+        return { stageEl: el, bottomBarEl: bottomBarInside };
       }
 
       // Track the outermost stationary container spanning the media stage (not an inner carousel slide)
@@ -376,7 +432,7 @@
     // 1. Bypass clipping on intermediate wrappers strictly between targetEl and stageEl
     let el = targetEl.parentElement;
     let depth = 0;
-    while (el && el !== stageEl && el !== document.body && depth < 12) {
+    while (el && el !== stageEl && el !== document.body && depth < 16) {
       const computed = getComputedStyle(el);
       const clipsOverflow =
         computed.overflow !== 'visible' ||
@@ -396,11 +452,20 @@
       depth += 1;
     }
 
-    // 2. Enforce clean clipping at the media stage boundary so the image NEVER
-    //    overflows into the right-hand comments sidebar or over the bottom action bar
+    // 2. Enforce clean clipping at the full media stage boundary so the image expands
+    //    across the entire preview pane without bleeding into the comments sidebar
     if (stageEl && stageEl !== document.body) {
       saveInlineStyle(stageEl, ['overflow', 'overflowX', 'overflowY']);
       stageEl.style.overflow = 'hidden';
+    }
+
+    // Keep X's bottom action bar clickable above the zoomed photo if stageEl wraps both
+    if (activeBottomBarEl && activeBottomBarEl.isConnected) {
+      saveInlineStyle(activeBottomBarEl, ['position', 'zIndex']);
+      if (getComputedStyle(activeBottomBarEl).position === 'static') {
+        activeBottomBarEl.style.position = 'relative';
+      }
+      activeBottomBarEl.style.zIndex = '10';
     }
 
     // 3. Prepare transformed element without punching over X's modal controls
@@ -938,7 +1003,7 @@
     'wheel',
     (e) => {
       checkActiveStateIntegrity();
-      const img = getModalImage(e.target);
+      const img = getModalImage(e.target, e.clientX, e.clientY);
       if (!img) return;
 
       e.preventDefault();
@@ -991,7 +1056,7 @@
       checkActiveStateIntegrity();
       if (toolbarRoot && toolbarRoot.contains(e.target)) return;
 
-      const img = getModalImage(e.target);
+      const img = getModalImage(e.target, e.clientX, e.clientY);
       if (!img) return;
 
       e.preventDefault();
@@ -1066,7 +1131,7 @@
       }
 
       if (e.button !== 0 || e.altKey || scale <= 1) return;
-      const img = getModalImage(e.target);
+      const img = getModalImage(e.target, e.clientX, e.clientY);
       if (!img) return;
 
       e.preventDefault();
@@ -1112,7 +1177,7 @@
 
       if (toolbarRoot && toolbarRoot.contains(e.target)) return;
 
-      const img = getModalImage(e.target);
+      const img = getModalImage(e.target, e.clientX, e.clientY);
       if (!img) return;
 
       toolbarHoverImg = img;
