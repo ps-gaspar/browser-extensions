@@ -4,11 +4,12 @@
   const MIN_SCALE = 1;
   const MAX_SCALE = 20;
   const DRAG_THRESHOLD_PX = 4;
-  const HUD_HIDE_DELAY_MS = 1200;
+  const TOOLBAR_HIDE_DELAY_MS = 1800;
   const TALL_ASPECT_RATIO = 2;
 
-  // Active zoom session state
+  // Active photo session state
   let scale = 1;
+  let rotation = 0; // degrees: 0, 90, 180, 270
   let panX = 0;
   let panY = 0;
   let isDragging = false;
@@ -19,13 +20,15 @@
   let dragStartPanY = 0;
 
   let activeImg = null;
-  let activeTargetEl = null; // Either the photo wrapper or the <img> itself
-  let activeBgEl = null; // X's sibling CSS background-image placeholder div
+  let activeTargetEl = null; // Photo wrapper or <img>
+  let activeBgEl = null; // X's sibling CSS background-image div
+  let activeStageEl = null; // Media stage viewport (clipped cleanly before comments sidebar)
   let activePath = '';
   let rafId = 0;
   let transitionTimer = 0;
-  let hudHideTimer = 0;
+  let toolbarHideTimer = 0;
   let didDragResetTimer = 0;
+  let isHoveringToolbar = false;
 
   // Stores original inline styles for every modified element so reset is 100% clean
   const savedStyles = new Map();
@@ -33,10 +36,15 @@
   // Tracks orig upgrade state per <img>: 'loading' | 'loaded' | 'error'
   const origStatus = new WeakMap();
 
-  // Lazily created HUD elements
-  let hudRoot = null;
-  let hudLabel = null;
-  let hudResetBtn = null;
+  // Lazily created X-native floating toolbar
+  let toolbarRoot = null;
+  let btnZoomOut = null;
+  let btnZoomReset = null;
+  let btnZoomIn = null;
+  let btnRotate = null;
+  let btnOpenOrig = null;
+  let toolbarHoverImg = null;
+  let toolbarHoverStage = null;
 
   function clamp(value, min, max) {
     return Math.min(max, Math.max(min, value));
@@ -66,7 +74,6 @@
     try {
       const url = new URL(urlStr, location.href);
       if (!url.hostname.endsWith('twimg.com')) return null;
-      // Handle legacy :large / :small path suffixes if encountered
       url.pathname = url.pathname.replace(/:(orig|large|medium|small|thumb|4096x4096)$/i, '');
       url.searchParams.set('name', 'orig');
       return url.toString();
@@ -84,6 +91,10 @@
     }
   }
 
+  function isTransformed() {
+    return scale > 1 || rotation !== 0;
+  }
+
   function findPhotoImgFromTarget(target) {
     if (!(target instanceof Element)) return null;
 
@@ -96,7 +107,6 @@
       return directImg;
     }
 
-    // X often layers a background-image div or transparent overlay over the <img>
     const parent = target.parentElement;
     if (parent) {
       const siblingImg = parent.querySelector('img[src*="pbs.twimg.com/media/"]');
@@ -112,28 +122,56 @@
     return null;
   }
 
-  function getModalImage(target) {
+  function getModalDialog(target) {
+    if (target instanceof Element) {
+      const d = target.closest('[role="dialog"], [aria-modal="true"]');
+      if (d) return d;
+    }
+    if (location.pathname.includes('/photo/')) {
+      return document.querySelector('[role="dialog"], [aria-modal="true"]');
+    }
+    return null;
+  }
+
+  function getModalImage(target, allowControls = false) {
     if (!(target instanceof Element)) return null;
 
     const dialog = target.closest('[role="dialog"], [aria-modal="true"]');
     const inPhotoRoute = location.pathname.includes('/photo/');
     if (!inPhotoRoute && !dialog) return null;
 
-    // Ignore clicks/scrolls directly on interactive controls (buttons, links, reply sidebar)
-    if (target.closest('button, [role="button"], a[href], input, textarea')) {
+    if (toolbarRoot && toolbarRoot.contains(target)) {
+      return activeImg || toolbarHoverImg;
+    }
+
+    if (!allowControls && target.closest('button, [role="button"], a[href], input, textarea')) {
       return null;
+    }
+
+    // Ignore events inside the right-hand comments/replies sidebar
+    if (dialog) {
+      const stage = activeStageEl || toolbarHoverStage;
+      if (stage && stage.isConnected && !stage.contains(target)) {
+        const sr = stage.getBoundingClientRect();
+        const tr = target.getBoundingClientRect();
+        if (tr.left >= sr.right - 4) return null;
+      }
     }
 
     const direct = findPhotoImgFromTarget(target);
     if (direct) return direct;
 
-    // If pointer is inside the photo stage of a /photo/ modal, resolve the active slide image
+    // Only fall back to viewport-center slide lookup when pointer is in the media pane,
+    // not inside the scrollable comments column
+    if (target.closest('article, [data-testid="tweet"], [data-testid="cellInnerDiv"]')) {
+      return null;
+    }
+
     const scope = dialog || document;
     const candidates = scope.querySelectorAll('img[src*="pbs.twimg.com/media/"]');
     if (candidates.length === 0) return null;
     if (candidates.length === 1) return candidates[0];
 
-    // Pick the visible candidate closest to the viewport center (handles carousel slides)
     const cx = window.innerWidth / 2;
     const cy = window.innerHeight / 2;
     let bestImg = null;
@@ -168,8 +206,6 @@
   }
 
   function resolveTransformTarget(img, bgEl) {
-    // If X rendered a wrapper containing only the background-image div + <img>,
-    // transforming the wrapper keeps both aligned before orig loads.
     const parent = img.parentElement;
     if (
       parent &&
@@ -180,6 +216,92 @@
       return parent;
     }
     return img;
+  }
+
+  function hasRightSidebarSibling(el) {
+    const parent = el.parentElement;
+    if (!parent || parent.children.length < 2) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 100 || rect.height < window.innerHeight * 0.5) return false;
+
+    for (const sib of parent.children) {
+      if (sib === el) continue;
+      const sr = sib.getBoundingClientRect();
+      if (
+        sr.width >= 220 &&
+        sr.height >= window.innerHeight * 0.5 &&
+        sr.left >= rect.right - 8
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasBottomBarSibling(el) {
+    const parent = el.parentElement;
+    if (!parent || parent.children.length < 2) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.height < window.innerHeight * 0.5) return false;
+
+    for (const sib of parent.children) {
+      if (sib === el) continue;
+      const sr = sib.getBoundingClientRect();
+      if (
+        sr.height >= 28 &&
+        sr.height <= 100 &&
+        sr.width >= rect.width * 0.4 &&
+        sr.top >= rect.bottom - 8
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Finds the media viewport container inside X's /photo/ modal so zoomed images
+   * break out of tight aspect-ratio wrappers while staying cleanly clipped
+   * inside the media stage (never bleeding over the comments sidebar or action bar).
+   */
+  function findMediaStage(targetEl) {
+    const dialog = targetEl.closest('[role="dialog"], [aria-modal="true"]');
+    let el = targetEl.parentElement;
+    let prevLargeEl = null;
+    let depth = 0;
+
+    while (el && el !== document.body && el !== document.documentElement && depth < 14) {
+      const rect = el.getBoundingClientRect();
+
+      // If this container has the bottom action bar as its sibling below, it is the exact photo viewport
+      if (hasBottomBarSibling(el)) {
+        return el;
+      }
+
+      // If this container sits to the left of the comments sidebar, return the photo viewport inside it
+      // (or this container itself if no inner full-stage viewport was seen)
+      if (hasRightSidebarSibling(el)) {
+        return prevLargeEl || el;
+      }
+
+      // Track the first ancestor that spans the full media stage
+      if (
+        !prevLargeEl &&
+        rect.width >= window.innerWidth * 0.45 &&
+        rect.height >= window.innerHeight * 0.7
+      ) {
+        prevLargeEl = el;
+      }
+
+      if (el === dialog) {
+        return prevLargeEl || el;
+      }
+
+      el = el.parentElement;
+      depth += 1;
+    }
+
+    return prevLargeEl || dialog || targetEl.parentElement;
   }
 
   function saveInlineStyle(el, props) {
@@ -204,11 +326,11 @@
     savedStyles.clear();
   }
 
-  function ensureClippingBypassed(targetEl) {
+  function ensureStageClipping(targetEl, stageEl) {
+    // 1. Bypass clipping on intermediate wrappers strictly between targetEl and stageEl
     let el = targetEl.parentElement;
     let depth = 0;
-
-    while (el && el !== document.body && el !== document.documentElement && depth < 10) {
+    while (el && el !== stageEl && el !== document.body && depth < 12) {
       const computed = getComputedStyle(el);
       const clipsOverflow =
         computed.overflow !== 'visible' ||
@@ -219,37 +341,32 @@
 
       if (clipsOverflow || hasContain || hasClipPath) {
         saveInlineStyle(el, ['overflow', 'overflowX', 'overflowY', 'contain', 'clipPath']);
-        if (clipsOverflow) {
-          el.style.overflow = 'visible';
-        }
-        if (hasContain) {
-          el.style.contain = 'none';
-        }
-        if (hasClipPath) {
-          el.style.clipPath = 'none';
-        }
+        if (clipsOverflow) el.style.overflow = 'visible';
+        if (hasContain) el.style.contain = 'none';
+        if (hasClipPath) el.style.clipPath = 'none';
       }
 
-      if (el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true') {
-        break;
-      }
       el = el.parentElement;
       depth += 1;
     }
 
-    // Elevate the zoomed image above X's Theater-mode sidebar and modal chrome
-    saveInlineStyle(targetEl, ['position', 'zIndex', 'willChange', 'transformOrigin', 'transform', 'cursor']);
+    // 2. Enforce clean clipping at the media stage boundary so the image NEVER
+    //    overflows into the right-hand comments sidebar or over the bottom action bar
+    if (stageEl && stageEl !== document.body) {
+      saveInlineStyle(stageEl, ['overflow', 'overflowX', 'overflowY']);
+      stageEl.style.overflow = 'hidden';
+    }
+
+    // 3. Prepare transformed element without punching over X's modal controls
+    saveInlineStyle(targetEl, ['position', 'willChange', 'transformOrigin', 'transform', 'cursor']);
     if (getComputedStyle(targetEl).position === 'static') {
       targetEl.style.position = 'relative';
     }
-    targetEl.style.zIndex = '9999';
     targetEl.style.willChange = 'transform';
     targetEl.style.transformOrigin = 'center center';
   }
 
   function revealCrispImg(img, bgEl) {
-    // Ensure the upgraded <img> is actually visible (X sets opacity: 0 on .css-9pa8cd)
-    // and hide the low-res background-image placeholder to prevent double rendering.
     saveInlineStyle(img, ['opacity', 'zIndex', 'objectFit']);
     img.style.opacity = '1';
     img.style.zIndex = '1';
@@ -278,12 +395,12 @@
       img.removeAttribute('srcset');
       origStatus.set(img, 'loaded');
       revealCrispImg(img, bgEl);
-      updateHud();
+      updateToolbar();
       return;
     }
 
     origStatus.set(img, 'loading');
-    updateHud();
+    updateToolbar();
 
     const preloader = new Image();
     preloader.decoding = 'async';
@@ -293,131 +410,270 @@
       img.src = origUrl;
       origStatus.set(img, 'loaded');
 
-      if (activeImg === img && scale > 1) {
+      if (activeImg === img && isTransformed()) {
         revealCrispImg(img, bgEl);
-        updateHud();
+      }
+      if (activeImg === img || toolbarHoverImg === img) {
+        updateToolbar();
       }
     };
 
     preloader.onerror = () => {
       origStatus.set(img, 'error');
-      if (activeImg === img) updateHud();
+      if (activeImg === img || toolbarHoverImg === img) {
+        updateToolbar();
+      }
     };
 
     preloader.src = origUrl;
   }
 
-  function ensureHud() {
-    if (hudRoot && hudRoot.isConnected) return;
+  function createSvgIcon(pathD) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.style.display = 'block';
+    svg.style.pointerEvents = 'none';
 
-    hudRoot = document.createElement('div');
-    hudRoot.id = 'x-photo-zoom-hud';
-    Object.assign(hudRoot.style, {
-      position: 'fixed',
-      right: '20px',
-      bottom: '20px',
-      zIndex: '2147483647',
-      display: 'flex',
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', pathD);
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function createToolbarButton(title, content) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+    Object.assign(btn.style, {
+      all: 'unset',
+      boxSizing: 'border-box',
+      display: 'inline-flex',
       alignItems: 'center',
-      gap: '8px',
-      padding: '6px 11px',
+      justifyContent: 'center',
+      height: '28px',
+      minWidth: '28px',
+      padding: '0 6px',
       borderRadius: '9999px',
-      background: 'rgba(15, 20, 25, 0.84)',
-      backdropFilter: 'blur(8px)',
-      WebkitBackdropFilter: 'blur(8px)',
-      border: '1px solid rgba(255, 255, 255, 0.14)',
-      boxShadow: '0 4px 16px rgba(0, 0, 0, 0.35)',
       color: '#eff3f4',
-      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+      cursor: 'pointer',
       fontSize: '12px',
       fontWeight: '600',
       lineHeight: '1',
       fontVariantNumeric: 'tabular-nums',
-      letterSpacing: '0.01em',
-      pointerEvents: 'none',
+      transition: 'background-color 120ms ease, opacity 120ms ease'
+    });
+
+    btn.addEventListener('mouseenter', () => {
+      btn.style.backgroundColor = 'rgba(239, 243, 244, 0.14)';
+    });
+    btn.addEventListener('mouseleave', () => {
+      btn.style.backgroundColor = 'transparent';
+    });
+
+    if (typeof content === 'string') {
+      btn.textContent = content;
+    } else {
+      btn.appendChild(content);
+    }
+    return btn;
+  }
+
+  function createDivider() {
+    const div = document.createElement('span');
+    Object.assign(div.style, {
+      width: '1px',
+      height: '14px',
+      background: 'rgba(255, 255, 255, 0.16)',
+      margin: '0 2px',
+      flexShrink: '0'
+    });
+    return div;
+  }
+
+  function ensureToolbar() {
+    if (toolbarRoot && toolbarRoot.isConnected) return;
+
+    toolbarRoot = document.createElement('div');
+    toolbarRoot.id = 'x-photo-zoom-toolbar';
+    Object.assign(toolbarRoot.style, {
+      position: 'fixed',
+      top: '12px',
+      left: '50%',
+      transform: 'translateX(-50%) translateY(-4px)',
+      zIndex: '2147483647',
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '2px',
+      height: '36px',
+      padding: '0 6px',
+      borderRadius: '9999px',
+      background: 'rgba(15, 20, 25, 0.78)',
+      backdropFilter: 'blur(8px)',
+      WebkitBackdropFilter: 'blur(8px)',
+      border: '1px solid rgba(255, 255, 255, 0.12)',
+      boxShadow: '0 2px 12px rgba(0, 0, 0, 0.35)',
+      color: '#eff3f4',
+      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
       opacity: '0',
-      transform: 'translateY(4px)',
-      transition: 'opacity 160ms ease, transform 160ms ease',
+      pointerEvents: 'none',
+      transition: 'opacity 150ms ease, transform 150ms ease',
       userSelect: 'none'
     });
 
-    hudLabel = document.createElement('span');
+    btnZoomOut = createToolbarButton('Zoom out (-)', createSvgIcon('M5 12h14'));
+    btnZoomReset = createToolbarButton('Reset zoom & rotation (0)', '100%');
+    btnZoomReset.style.padding = '0 8px';
+    btnZoomReset.style.minWidth = '54px';
+    btnZoomIn = createToolbarButton('Zoom in (+)', createSvgIcon('M12 5v14M5 12h14'));
+    btnRotate = createToolbarButton(
+      'Rotate 90\u00b0 (R)',
+      createSvgIcon('M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6')
+    );
+    btnOpenOrig = createToolbarButton(
+      'Open full-res ORIG in new tab',
+      createSvgIcon('M14 3h7v7M10 14L21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5')
+    );
 
-    hudResetBtn = document.createElement('button');
-    hudResetBtn.type = 'button';
-    hudResetBtn.textContent = 'Reset';
-    Object.assign(hudResetBtn.style, {
-      all: 'unset',
-      cursor: 'pointer',
-      pointerEvents: 'auto',
-      padding: '2px 7px',
-      borderRadius: '9999px',
-      background: 'rgba(255, 255, 255, 0.14)',
-      color: '#ffffff',
-      fontSize: '11px',
-      fontWeight: '600',
-      lineHeight: '1.3'
+    btnZoomOut.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      stepZoom(1 / 1.35);
     });
 
-    hudResetBtn.addEventListener('click', (e) => {
+    btnZoomIn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      stepZoom(1.35);
+    });
+
+    btnZoomReset.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
       resetZoom();
     });
 
-    hudRoot.append(hudLabel, hudResetBtn);
-    document.body.appendChild(hudRoot);
+    btnRotate.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      rotatePhoto();
+    });
+
+    btnOpenOrig.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const img = activeImg || toolbarHoverImg;
+      if (!img) return;
+      const origUrl = toOrigUrl(img.currentSrc || img.src);
+      if (origUrl) {
+        window.open(origUrl, '_blank', 'noopener,noreferrer');
+      }
+    });
+
+    toolbarRoot.addEventListener('mouseenter', () => {
+      isHoveringToolbar = true;
+      clearTimeout(toolbarHideTimer);
+    });
+
+    toolbarRoot.addEventListener('mouseleave', () => {
+      isHoveringToolbar = false;
+      scheduleToolbarHide();
+    });
+
+    toolbarRoot.append(
+      btnZoomOut,
+      btnZoomReset,
+      btnZoomIn,
+      createDivider(),
+      btnRotate,
+      btnOpenOrig
+    );
+
+    document.body.appendChild(toolbarRoot);
   }
 
-  function hideHud() {
-    if (!hudRoot) return;
-    clearTimeout(hudHideTimer);
-    hudRoot.style.opacity = '0';
-    hudRoot.style.transform = 'translateY(4px)';
-    hudResetBtn.style.pointerEvents = 'none';
+  function positionToolbar(stageEl) {
+    if (!toolbarRoot) return;
+    if (stageEl && stageEl.isConnected) {
+      const r = stageEl.getBoundingClientRect();
+      if (r.width > 120 && r.height > 120) {
+        const centerX = r.left + r.width / 2;
+        const topY = Math.max(12, r.top + 12);
+        toolbarRoot.style.left = `${centerX.toFixed(1)}px`;
+        toolbarRoot.style.top = `${topY.toFixed(1)}px`;
+        return;
+      }
+    }
+    toolbarRoot.style.left = '50%';
+    toolbarRoot.style.top = '12px';
   }
 
-  function updateHud() {
-    if (!activeImg || scale <= 1) {
-      hideHud();
+  function hideToolbar() {
+    if (!toolbarRoot) return;
+    clearTimeout(toolbarHideTimer);
+    toolbarRoot.style.opacity = '0';
+    toolbarRoot.style.transform = 'translateX(-50%) translateY(-4px)';
+    toolbarRoot.style.pointerEvents = 'none';
+  }
+
+  function scheduleToolbarHide() {
+    clearTimeout(toolbarHideTimer);
+    const img = activeImg || toolbarHoverImg;
+    const status = img ? origStatus.get(img) : null;
+    if (isHoveringToolbar || status === 'loading') return;
+    toolbarHideTimer = setTimeout(hideToolbar, TOOLBAR_HIDE_DELAY_MS);
+  }
+
+  function updateToolbar() {
+    const img = activeImg || toolbarHoverImg;
+    const stage = activeStageEl || toolbarHoverStage;
+    if (!img || !img.isConnected) {
+      hideToolbar();
       return;
     }
 
-    ensureHud();
+    ensureToolbar();
+    positionToolbar(stage);
+
     const pct = Math.round(scale * 100);
-    const status = origStatus.get(activeImg);
-    const suffix =
+    const status = origStatus.get(img);
+    const rotPart = rotation !== 0 ? ` \u00b7 ${rotation}\u00b0` : '';
+    const origPart =
       status === 'loaded'
-        ? 'ORIG'
+        ? ' \u00b7 ORIG'
         : status === 'loading'
-          ? 'Loading ORIG\u2026'
-          : status === 'error'
-            ? 'PREVIEW'
-            : '';
+          ? ' \u00b7 ORIG\u2026'
+          : '';
 
-    hudLabel.textContent = suffix ? `${pct}% \u00b7 ${suffix}` : `${pct}%`;
-    hudRoot.style.opacity = '1';
-    hudRoot.style.transform = 'translateY(0)';
-    hudResetBtn.style.pointerEvents = 'auto';
+    btnZoomReset.textContent = `${pct}%${rotPart}${origPart}`;
+    btnZoomOut.style.opacity = scale <= MIN_SCALE ? '0.4' : '1';
+    btnZoomIn.style.opacity = scale >= MAX_SCALE ? '0.4' : '1';
 
-    clearTimeout(hudHideTimer);
-    // Keep HUD visible while ORIG is still loading; fade out after inactivity once settled
-    if (status !== 'loading') {
-      hudHideTimer = setTimeout(hideHud, HUD_HIDE_DELAY_MS);
-    }
+    toolbarRoot.style.opacity = '1';
+    toolbarRoot.style.transform = 'translateX(-50%) translateY(0)';
+    toolbarRoot.style.pointerEvents = 'auto';
+
+    scheduleToolbarHide();
   }
 
   function flushTransform(animate = false) {
     rafId = 0;
     if (!activeTargetEl) return;
 
-    if (scale <= 1) {
+    if (!isTransformed()) {
       activeTargetEl.style.transform = '';
       activeTargetEl.style.cursor = '';
       return;
     }
 
-    ensureClippingBypassed(activeTargetEl);
+    ensureStageClipping(activeTargetEl, activeStageEl);
 
     if (animate) {
       clearTimeout(transitionTimer);
@@ -430,9 +686,10 @@
       activeTargetEl.style.transition = '';
     }
 
-    activeTargetEl.style.transform = `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
-    activeTargetEl.style.cursor = isDragging ? 'grabbing' : 'grab';
-    updateHud();
+    const rotStr = rotation !== 0 ? ` rotate(${rotation}deg)` : '';
+    activeTargetEl.style.transform = `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) scale(${scale.toFixed(4)})${rotStr}`;
+    activeTargetEl.style.cursor = scale > 1 ? (isDragging ? 'grabbing' : 'grab') : '';
+    updateToolbar();
   }
 
   function scheduleTransform(animate = false) {
@@ -451,6 +708,8 @@
 
   function activateImage(img) {
     if (activeImg === img && activeTargetEl && activeImg.isConnected) {
+      // Re-resolve stage in case the user toggled X's >> comments sidebar
+      activeStageEl = findMediaStage(activeTargetEl);
       return;
     }
     if (activeImg) {
@@ -459,7 +718,55 @@
     activeImg = img;
     activeBgEl = findBackgroundSibling(img);
     activeTargetEl = resolveTransformTarget(img, activeBgEl);
+    activeStageEl = findMediaStage(activeTargetEl);
     activePath = location.pathname;
+  }
+
+  function stepZoom(factor) {
+    const img = activeImg || toolbarHoverImg;
+    if (!img || !img.isConnected) return;
+
+    activateImage(img);
+    upgradeToOrig(img, activeBgEl);
+
+    let nextScale = clamp(scale * factor, MIN_SCALE, MAX_SCALE);
+    if (factor < 1 && nextScale < 1.05) {
+      nextScale = 1;
+    }
+
+    if (nextScale === 1 && rotation === 0) {
+      resetZoom();
+      return;
+    }
+
+    if (nextScale === 1) {
+      scale = 1;
+      panX = 0;
+      panY = 0;
+    } else {
+      const ratio = nextScale / scale;
+      panX *= ratio;
+      panY *= ratio;
+      scale = nextScale;
+    }
+
+    scheduleTransform(true);
+  }
+
+  function rotatePhoto() {
+    const img = activeImg || toolbarHoverImg;
+    if (!img || !img.isConnected) return;
+
+    activateImage(img);
+    upgradeToOrig(img, activeBgEl);
+
+    rotation = (rotation + 90) % 360;
+    if (!isTransformed()) {
+      resetZoom();
+      return;
+    }
+
+    scheduleTransform(true);
   }
 
   function resetZoom() {
@@ -473,6 +780,7 @@
     }
 
     scale = 1;
+    rotation = 0;
     panX = 0;
     panY = 0;
     isDragging = false;
@@ -481,21 +789,33 @@
     activeImg = null;
     activeTargetEl = null;
     activeBgEl = null;
+    activeStageEl = null;
     activePath = '';
-    hideHud();
+
+    if (toolbarHoverImg && toolbarHoverImg.isConnected && location.pathname.includes('/photo/')) {
+      updateToolbar();
+    } else {
+      toolbarHoverImg = null;
+      toolbarHoverStage = null;
+      hideToolbar();
+    }
   }
 
   function checkActiveStateIntegrity() {
-    if (!activeImg) return;
-    if (!activeImg.isConnected || (activePath && location.pathname !== activePath)) {
+    if (activeImg && (!activeImg.isConnected || (activePath && location.pathname !== activePath))) {
       resetZoom();
+    }
+    if (toolbarHoverImg && (!toolbarHoverImg.isConnected || !location.pathname.includes('/photo/'))) {
+      toolbarHoverImg = null;
+      toolbarHoverStage = null;
+      if (!activeImg) hideToolbar();
     }
   }
 
   function normalizeWheelDeltaY(e) {
     let dy = e.deltaY;
-    if (e.deltaMode === 1) dy *= 16; // DOM_DELTA_LINE
-    else if (e.deltaMode === 2) dy *= 400; // DOM_DELTA_PAGE
+    if (e.deltaMode === 1) dy *= 16;
+    else if (e.deltaMode === 2) dy *= 400;
     return dy;
   }
 
@@ -517,38 +837,46 @@
       if (dy === 0) return;
 
       const factor = e.ctrlKey
-        ? Math.exp(-clamp(dy, -80, 80) * 0.012) // Trackpad pinch
-        : Math.exp(-clamp(dy, -150, 150) * 0.0022); // Mouse wheel / two-finger scroll
+        ? Math.exp(-clamp(dy, -80, 80) * 0.012)
+        : Math.exp(-clamp(dy, -150, 150) * 0.0022);
 
       let nextScale = clamp(scale * factor, MIN_SCALE, MAX_SCALE);
       if (dy > 0 && nextScale < 1.02) {
         nextScale = 1;
       }
 
-      if (nextScale === 1) {
+      if (nextScale === 1 && rotation === 0) {
         resetZoom();
         return;
       }
 
-      const rect = activeTargetEl.getBoundingClientRect();
-      const offsetX = e.clientX - (rect.left + rect.width / 2);
-      const offsetY = e.clientY - (rect.top + rect.height / 2);
-      const ratio = nextScale / scale;
+      if (nextScale === 1) {
+        scale = 1;
+        panX = 0;
+        panY = 0;
+      } else {
+        const rect = activeTargetEl.getBoundingClientRect();
+        const offsetX = e.clientX - (rect.left + rect.width / 2);
+        const offsetY = e.clientY - (rect.top + rect.height / 2);
+        const ratio = nextScale / scale;
 
-      panX -= offsetX * (ratio - 1);
-      panY -= offsetY * (ratio - 1);
-      scale = nextScale;
+        panX -= offsetX * (ratio - 1);
+        panY -= offsetY * (ratio - 1);
+        scale = nextScale;
+      }
 
       scheduleTransform(false);
     },
     { passive: false, capture: true }
   );
 
-  // 2. Double-click: smart zoom for tall narrow screenshots, 2.5x cursor-centered for standard images
+  // 2. Double-click: smart zoom for tall screenshots, 2.5x cursor-centered for standard images
   window.addEventListener(
     'dblclick',
     (e) => {
       checkActiveStateIntegrity();
+      if (toolbarRoot && toolbarRoot.contains(e.target)) return;
+
       const img = getModalImage(e.target);
       if (!img) return;
 
@@ -559,27 +887,36 @@
       upgradeToOrig(img, activeBgEl);
 
       if (scale > 1) {
-        resetZoom();
+        if (rotation === 0) {
+          resetZoom();
+        } else {
+          scale = 1;
+          panX = 0;
+          panY = 0;
+          scheduleTransform(true);
+        }
         return;
       }
 
       const rect = activeTargetEl.getBoundingClientRect();
+      const stageRect = activeStageEl
+        ? activeStageEl.getBoundingClientRect()
+        : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+
       const natW = img.naturalWidth || rect.width;
       const natH = img.naturalHeight || rect.height;
       const aspect = natW > 0 ? natH / natW : 1;
 
       if (aspect > TALL_ASPECT_RATIO && rect.width > 0) {
-        // Ultra-tall narrow image: scale to readable width (1:1 natural width or ~80% viewport)
-        const targetWidth = Math.min(natW, window.innerWidth * 0.8);
+        const targetWidth = Math.min(natW, stageRect.width * 0.85);
         const smartScale = clamp(targetWidth / rect.width, 2, 10);
 
         const offsetY = e.clientY - (rect.top + rect.height / 2);
         const zoomedHalfH = (rect.height * smartScale) / 2;
         const baseCenterY = rect.top + rect.height / 2;
-        // Desired pan aligns clicked Y under cursor, clamped so top/bottom stay in bounds
         const rawPanY = -offsetY * (smartScale - 1);
-        const maxPanY = Math.max(0, zoomedHalfH - baseCenterY + 24);
-        const minPanY = Math.min(0, window.innerHeight - baseCenterY - zoomedHalfH - 24);
+        const maxPanY = Math.max(0, zoomedHalfH - (baseCenterY - stageRect.top) + 24);
+        const minPanY = Math.min(0, stageRect.top + stageRect.height - baseCenterY - zoomedHalfH - 24);
 
         scale = smartScale;
         panX = 0;
@@ -604,11 +941,11 @@
     'mousedown',
     (e) => {
       checkActiveStateIntegrity();
+      if (toolbarRoot && toolbarRoot.contains(e.target)) return;
 
-      // Prevent browser autoscroll when middle-clicking a photo to open orig in a new tab
       if (e.button === 1 && !e.altKey && !e.ctrlKey && !e.metaKey) {
         const photoImg = findPhotoImgFromTarget(e.target);
-        if (photoImg && (location.pathname.includes('/photo/') || e.target.closest('[role="dialog"], [aria-modal="true"]'))) {
+        if (photoImg && (location.pathname.includes('/photo/') || getModalDialog(e.target))) {
           e.preventDefault();
         }
         return;
@@ -634,20 +971,42 @@
   window.addEventListener(
     'mousemove',
     (e) => {
-      if (!isDragging || !activeTargetEl) return;
+      if (isDragging && activeTargetEl) {
+        const dx = e.clientX - dragStartClientX;
+        const dy = e.clientY - dragStartClientY;
 
-      const dx = e.clientX - dragStartClientX;
-      const dy = e.clientY - dragStartClientY;
+        if (!didDrag && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+          didDrag = true;
+        }
 
-      if (!didDrag && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
-        didDrag = true;
+        panX = dragStartPanX + dx;
+        panY = dragStartPanY + dy;
+        scheduleTransform(false);
+        return;
       }
 
-      panX = dragStartPanX + dx;
-      panY = dragStartPanY + dy;
-      scheduleTransform(false);
+      // Gently surface the X-native toolbar when moving pointer inside a /photo/ modal
+      if (!location.pathname.includes('/photo/')) {
+        if (toolbarHoverImg) {
+          toolbarHoverImg = null;
+          toolbarHoverStage = null;
+          if (!activeImg) hideToolbar();
+        }
+        return;
+      }
+
+      if (toolbarRoot && toolbarRoot.contains(e.target)) return;
+
+      const img = getModalImage(e.target);
+      if (!img) return;
+
+      toolbarHoverImg = img;
+      const bg = findBackgroundSibling(img);
+      const targetEl = resolveTransformTarget(img, bg);
+      toolbarHoverStage = findMediaStage(targetEl);
+      updateToolbar();
     },
-    true
+    { passive: true, capture: true }
   );
 
   window.addEventListener(
@@ -657,7 +1016,6 @@
       isDragging = false;
       if (activeTargetEl) scheduleTransform(false);
 
-      // Safety fallback in case mouseup occurred outside the modal and no click event fires
       if (didDrag) {
         clearTimeout(didDragResetTimer);
         didDragResetTimer = setTimeout(() => {
@@ -668,11 +1026,10 @@
     true
   );
 
-  // 4. Quick-open name=orig (Alt + Click anywhere, or Middle-Click in modal) & post-drag click suppression
+  // 4. Quick-open name=orig (Alt + Click anywhere, Middle-Click in modal) & post-drag suppression
   window.addEventListener(
     'click',
     (e) => {
-      // Suppress X's click-to-close backdrop handler after a pan drag
       if (didDrag) {
         clearTimeout(didDragResetTimer);
         didDrag = false;
@@ -682,7 +1039,8 @@
         return;
       }
 
-      // Alt + Left-Click any timeline or modal photo -> open name=orig in a new tab
+      if (toolbarRoot && toolbarRoot.contains(e.target)) return;
+
       if (e.altKey && e.button === 0 && !e.ctrlKey && !e.metaKey) {
         const photoImg = findPhotoImgFromTarget(e.target);
         if (photoImg) {
@@ -697,15 +1055,28 @@
         }
       }
 
-      // If zoomed in and user clicks a carousel arrow, close button, or backdrop, reset cleanly
-      if (activeImg && (!hudRoot || !hudRoot.contains(e.target))) {
-        const clickedControl =
+      // If user clicks X's carousel arrows, close button, or >> sidebar toggle
+      if (activeImg || toolbarHoverImg) {
+        const clickedButton =
           e.target instanceof Element &&
           Boolean(e.target.closest('button, [role="button"]'));
-        if (clickedControl) {
-          resetZoom();
+
+        if (clickedButton) {
+          // One-shot frame check: if modal closed or slide changed, reset;
+          // if user clicked >> (collapse/expand sidebar), re-anchor toolbar cleanly
+          requestAnimationFrame(() => {
+            checkActiveStateIntegrity();
+            if (activeImg && activeTargetEl) {
+              activeStageEl = findMediaStage(activeTargetEl);
+              ensureStageClipping(activeTargetEl, activeStageEl);
+              updateToolbar();
+            } else if (toolbarHoverImg && toolbarHoverImg.isConnected) {
+              const bg = findBackgroundSibling(toolbarHoverImg);
+              toolbarHoverStage = findMediaStage(resolveTransformTarget(toolbarHoverImg, bg));
+              updateToolbar();
+            }
+          });
         } else {
-          // One-shot check next frame in case X's SPA navigated or closed the modal
           requestAnimationFrame(checkActiveStateIntegrity);
         }
       }
@@ -718,8 +1089,7 @@
     (e) => {
       if (e.button !== 1) return;
       const inModal =
-        location.pathname.includes('/photo/') ||
-        (e.target instanceof Element && Boolean(e.target.closest('[role="dialog"], [aria-modal="true"]')));
+        location.pathname.includes('/photo/') || Boolean(getModalDialog(e.target));
       if (!inModal) return;
 
       const photoImg = findPhotoImgFromTarget(e.target);
@@ -735,17 +1105,34 @@
     true
   );
 
-  // 5. Keyboard & navigation state resets
+  // 5. Keyboard & navigation shortcuts / resets
   window.addEventListener(
     'keydown',
     (e) => {
-      if (!activeImg) return;
       if (isEditableTarget(e.target)) return;
+      if (!activeImg && !toolbarHoverImg && !location.pathname.includes('/photo/')) return;
 
-      if (e.key === '0' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        resetZoom();
-        return;
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === '0' && activeImg) {
+          e.preventDefault();
+          resetZoom();
+          return;
+        }
+        if ((e.key === '+' || e.key === '=') && (activeImg || toolbarHoverImg)) {
+          e.preventDefault();
+          stepZoom(1.35);
+          return;
+        }
+        if (e.key === '-' && activeImg) {
+          e.preventDefault();
+          stepZoom(1 / 1.35);
+          return;
+        }
+        if ((e.key === 'r' || e.key === 'R') && (activeImg || toolbarHoverImg)) {
+          e.preventDefault();
+          rotatePhoto();
+          return;
+        }
       }
 
       if (e.key === 'Escape' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -758,6 +1145,12 @@
   window.addEventListener('popstate', resetZoom);
   window.addEventListener('hashchange', resetZoom);
   window.addEventListener('resize', () => {
-    if (activeImg) checkActiveStateIntegrity();
+    checkActiveStateIntegrity();
+    if (activeImg && activeTargetEl) {
+      activeStageEl = findMediaStage(activeTargetEl);
+      positionToolbar(activeStageEl);
+    } else if (toolbarHoverStage) {
+      positionToolbar(toolbarHoverStage);
+    }
   });
 })();
