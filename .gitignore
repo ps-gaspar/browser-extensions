@@ -3,7 +3,8 @@
 Thumbs.db
 Desktop.ini
 
-# Packaged extensions & signing keys
+# Packaged extensions, browser-generated metadata & signing keys
+_metadata/
 *.zip
 *.crx
 *.xpi
