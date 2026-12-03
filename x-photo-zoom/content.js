@@ -133,6 +133,44 @@
     return null;
   }
 
+  function isInsideCommentsSidebar(target) {
+    if (!(target instanceof Element)) return false;
+    return Boolean(
+      target.closest(
+        'article, [data-testid="tweet"], [data-testid="cellInnerDiv"], [aria-label*="Timeline"]'
+      )
+    );
+  }
+
+  function getVisibleArea(el) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 40 || r.height < 40) return 0;
+    const visW = Math.max(0, Math.min(r.right, window.innerWidth) - Math.max(r.left, 0));
+    const visH = Math.max(0, Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0));
+    return visW * visH;
+  }
+
+  function findVisibleModalImage(dialog) {
+    const scope = dialog || document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
+    const candidates = scope.querySelectorAll('img[src*="pbs.twimg.com/media/"]');
+    if (candidates.length === 0) return null;
+
+    let bestImg = null;
+    let bestScore = 0;
+
+    for (const img of candidates) {
+      // Never pick reply/quote thumbnails from the comments sidebar
+      if (isInsideCommentsSidebar(img)) continue;
+      const area = getVisibleArea(img);
+      if (area > bestScore) {
+        bestScore = area;
+        bestImg = img;
+      }
+    }
+
+    return bestImg;
+  }
+
   function getModalImage(target, allowControls = false) {
     if (!(target instanceof Element)) return null;
 
@@ -141,7 +179,7 @@
     if (!inPhotoRoute && !dialog) return null;
 
     if (toolbarRoot && toolbarRoot.contains(target)) {
-      return activeImg || toolbarHoverImg;
+      return getCurrentModalImage();
     }
 
     if (!allowControls && target.closest('button, [role="button"], a[href], input, textarea')) {
@@ -149,47 +187,53 @@
     }
 
     // Ignore events inside the right-hand comments/replies sidebar
-    if (dialog) {
-      const stage = activeStageEl || toolbarHoverStage;
-      if (stage && stage.isConnected && !stage.contains(target)) {
-        const sr = stage.getBoundingClientRect();
-        const tr = target.getBoundingClientRect();
-        if (tr.left >= sr.right - 4) return null;
-      }
-    }
-
-    const direct = findPhotoImgFromTarget(target);
-    if (direct) return direct;
-
-    // Only fall back to viewport-center slide lookup when pointer is in the media pane,
-    // not inside the scrollable comments column
-    if (target.closest('article, [data-testid="tweet"], [data-testid="cellInnerDiv"]')) {
+    if (isInsideCommentsSidebar(target)) {
       return null;
     }
 
-    const scope = dialog || document;
-    const candidates = scope.querySelectorAll('img[src*="pbs.twimg.com/media/"]');
-    if (candidates.length === 0) return null;
-    if (candidates.length === 1) return candidates[0];
+    const direct = findPhotoImgFromTarget(target);
+    if (direct && !isInsideCommentsSidebar(direct) && getVisibleArea(direct) > 0) {
+      return direct;
+    }
 
-    const cx = window.innerWidth / 2;
-    const cy = window.innerHeight / 2;
-    let bestImg = null;
-    let bestDist = Infinity;
+    const visibleImg = findVisibleModalImage(dialog);
+    if (!visibleImg) return null;
 
-    for (const img of candidates) {
-      const r = img.getBoundingClientRect();
-      if (r.width < 40 || r.height < 40) continue;
-      const dx = r.left + r.width / 2 - cx;
-      const dy = r.top + r.height / 2 - cy;
-      const dist = dx * dx + dy * dy;
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestImg = img;
+    // Verify pointer is within the media stage (not in empty space of the comments column)
+    if (dialog) {
+      const bg = findBackgroundSibling(visibleImg);
+      const { stageEl } = findMediaLayout(resolveTransformTarget(visibleImg, bg));
+      if (stageEl && stageEl.isConnected) {
+        const sr = stageEl.getBoundingClientRect();
+        const tr = target.getBoundingClientRect();
+        if (sr.width > 100 && sr.right > 50 && !stageEl.contains(target) && tr.left >= sr.right - 4) {
+          return null;
+        }
       }
     }
 
-    return bestImg;
+    return visibleImg;
+  }
+
+  function getCurrentModalImage() {
+    if (
+      activeImg &&
+      activeImg.isConnected &&
+      (!activePath || location.pathname === activePath) &&
+      getVisibleArea(activeImg) > 0
+    ) {
+      return activeImg;
+    }
+    if (
+      toolbarHoverImg &&
+      toolbarHoverImg.isConnected &&
+      location.pathname.includes('/photo/') &&
+      getVisibleArea(toolbarHoverImg) > 0
+    ) {
+      return toolbarHoverImg;
+    }
+    if (!location.pathname.includes('/photo/')) return null;
+    return findVisibleModalImage();
   }
 
   function findBackgroundSibling(img) {
@@ -267,7 +311,7 @@
   function findMediaLayout(targetEl) {
     const dialog = targetEl.closest('[role="dialog"], [aria-modal="true"]');
     let el = targetEl.parentElement;
-    let prevLargeEl = null;
+    let lastLargeEl = null;
     let depth = 0;
 
     while (el && el !== document.body && el !== document.documentElement && depth < 14) {
@@ -279,20 +323,22 @@
       }
 
       if (hasRightSidebarSibling(el)) {
-        const stageEl = prevLargeEl || el;
+        const stageEl = lastLargeEl || el;
         return { stageEl, bottomBarEl: findBottomBarSibling(stageEl) };
       }
 
+      // Track the outermost stationary container spanning the media stage (not an inner carousel slide)
       if (
-        !prevLargeEl &&
         rect.width >= window.innerWidth * 0.45 &&
-        rect.height >= window.innerHeight * 0.7
+        rect.height >= window.innerHeight * 0.7 &&
+        rect.left >= -20 &&
+        rect.right <= window.innerWidth + 20
       ) {
-        prevLargeEl = el;
+        lastLargeEl = el;
       }
 
       if (el === dialog) {
-        const stageEl = prevLargeEl || el;
+        const stageEl = lastLargeEl || el;
         return { stageEl, bottomBarEl: findBottomBarSibling(stageEl) };
       }
 
@@ -300,7 +346,7 @@
       depth += 1;
     }
 
-    const stageEl = prevLargeEl || dialog || targetEl.parentElement;
+    const stageEl = lastLargeEl || dialog || targetEl.parentElement;
     return { stageEl, bottomBarEl: stageEl ? findBottomBarSibling(stageEl) : null };
   }
 
@@ -568,7 +614,7 @@
     btnOpenOrig.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const img = activeImg || toolbarHoverImg;
+      const img = getCurrentModalImage();
       if (!img) return;
       const origUrl = toOrigUrl(img.currentSrc || img.src);
       if (origUrl) {
@@ -737,9 +783,11 @@
   }
 
   function stepZoom(factor) {
-    const img = activeImg || toolbarHoverImg;
+    checkActiveStateIntegrity();
+    const img = getCurrentModalImage();
     if (!img || !img.isConnected) return;
 
+    toolbarHoverImg = img;
     activateImage(img);
     upgradeToOrig(img, activeBgEl);
 
@@ -768,9 +816,11 @@
   }
 
   function rotatePhoto() {
-    const img = activeImg || toolbarHoverImg;
+    checkActiveStateIntegrity();
+    const img = getCurrentModalImage();
     if (!img || !img.isConnected) return;
 
+    toolbarHoverImg = img;
     activateImage(img);
     upgradeToOrig(img, activeBgEl);
 
@@ -818,10 +868,20 @@
   }
 
   function checkActiveStateIntegrity() {
-    if (activeImg && (!activeImg.isConnected || (activePath && location.pathname !== activePath))) {
+    if (
+      activeImg &&
+      (!activeImg.isConnected ||
+        (activePath && location.pathname !== activePath) ||
+        getVisibleArea(activeImg) === 0)
+    ) {
       resetZoom();
     }
-    if (toolbarHoverImg && (!toolbarHoverImg.isConnected || !location.pathname.includes('/photo/'))) {
+    if (
+      toolbarHoverImg &&
+      (!toolbarHoverImg.isConnected ||
+        !location.pathname.includes('/photo/') ||
+        getVisibleArea(toolbarHoverImg) === 0)
+    ) {
       toolbarHoverImg = null;
       toolbarHoverStage = null;
       toolbarHoverBottomBar = null;
@@ -834,16 +894,36 @@
       checkActiveStateIntegrity();
       return;
     }
-    const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
-    if (!dialog) return;
-    const img = dialog.querySelector('img[src*="pbs.twimg.com/media/"]');
-    if (!img) return;
+    const img = findVisibleModalImage();
+    if (!img) {
+      hideToolbar();
+      return;
+    }
     toolbarHoverImg = img;
     const bg = findBackgroundSibling(img);
     const layout = findMediaLayout(resolveTransformTarget(img, bg));
     toolbarHoverStage = layout.stageEl;
     toolbarHoverBottomBar = layout.bottomBarEl;
+    if (activeImg === img && activeTargetEl) {
+      activeStageEl = layout.stageEl;
+      activeBottomBarEl = layout.bottomBarEl;
+      if (isTransformed()) {
+        ensureStageClipping(activeTargetEl, activeStageEl);
+      }
+    }
     updateToolbar();
+  }
+
+  function scheduleModalSync() {
+    clearTimeout(modalOpenCheckTimer);
+    requestAnimationFrame(() => {
+      checkActiveStateIntegrity();
+      syncToolbarForOpenModal();
+    });
+    modalOpenCheckTimer = setTimeout(() => {
+      checkActiveStateIntegrity();
+      syncToolbarForOpenModal();
+    }, 180);
   }
 
   function normalizeWheelDeltaY(e) {
@@ -1094,33 +1174,17 @@
 
       // If user clicks a timeline photo to open the modal, show the bottom-bar controls once rendered
       if (!location.pathname.includes('/photo/') && findPhotoImgFromTarget(e.target)) {
-        clearTimeout(modalOpenCheckTimer);
-        modalOpenCheckTimer = setTimeout(syncToolbarForOpenModal, 140);
+        scheduleModalSync();
       }
 
       // If user clicks X's carousel arrows, close button, or >> sidebar toggle
-      if (activeImg || toolbarHoverImg) {
+      if (activeImg || toolbarHoverImg || location.pathname.includes('/photo/')) {
         const clickedButton =
           e.target instanceof Element &&
           Boolean(e.target.closest('button, [role="button"]'));
 
         if (clickedButton) {
-          requestAnimationFrame(() => {
-            checkActiveStateIntegrity();
-            if (activeImg && activeTargetEl) {
-              const layout = findMediaLayout(activeTargetEl);
-              activeStageEl = layout.stageEl;
-              activeBottomBarEl = layout.bottomBarEl;
-              ensureStageClipping(activeTargetEl, activeStageEl);
-              updateToolbar();
-            } else if (toolbarHoverImg && toolbarHoverImg.isConnected) {
-              const bg = findBackgroundSibling(toolbarHoverImg);
-              const layout = findMediaLayout(resolveTransformTarget(toolbarHoverImg, bg));
-              toolbarHoverStage = layout.stageEl;
-              toolbarHoverBottomBar = layout.bottomBarEl;
-              updateToolbar();
-            }
-          });
+          scheduleModalSync();
         } else {
           requestAnimationFrame(checkActiveStateIntegrity);
         }
@@ -1180,8 +1244,11 @@
         }
       }
 
-      if (e.key === 'Escape' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      if (e.key === 'Escape') {
         resetZoom();
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        resetZoom();
+        scheduleModalSync();
       }
     },
     true
