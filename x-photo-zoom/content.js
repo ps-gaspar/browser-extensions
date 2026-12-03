@@ -429,10 +429,25 @@
   }
 
   function ensureStageClipping(targetEl, stageEl) {
-    // 1. Bypass clipping on intermediate wrappers strictly between targetEl and stageEl
+    // 1. Bypass clipping on tight inner wrappers between targetEl and stageEl,
+    //    but NEVER strip overflow from a scrolled carousel container (doing so resets
+    //    scrollLeft to 0 and teleports slide 2+ off-screen!).
     let el = targetEl.parentElement;
     let depth = 0;
+    let effectiveClipBoundary = stageEl;
+
     while (el && el !== stageEl && el !== document.body && depth < 16) {
+      const isScrollCarousel =
+        el.scrollLeft > 0 ||
+        el.scrollTop > 0 ||
+        el.scrollWidth > el.clientWidth + 4 ||
+        el.scrollHeight > el.clientHeight + 4;
+
+      if (isScrollCarousel) {
+        effectiveClipBoundary = el;
+        break;
+      }
+
       const computed = getComputedStyle(el);
       const clipsOverflow =
         computed.overflow !== 'visible' ||
@@ -452,9 +467,15 @@
       depth += 1;
     }
 
-    // 2. Enforce clean clipping at the full media stage boundary so the image expands
-    //    across the entire preview pane without bleeding into the comments sidebar
-    if (stageEl && stageEl !== document.body) {
+    // 2. Enforce clean clipping at the media stage boundary (unless a scroll-snap
+    //    carousel already clips at the viewport boundary, in which case leave its overflow intact)
+    if (
+      effectiveClipBoundary &&
+      effectiveClipBoundary === stageEl &&
+      stageEl !== document.body &&
+      stageEl.scrollLeft === 0 &&
+      stageEl.scrollWidth <= stageEl.clientWidth + 4
+    ) {
       saveInlineStyle(stageEl, ['overflow', 'overflowX', 'overflowY']);
       stageEl.style.overflow = 'hidden';
     }
@@ -732,6 +753,8 @@
 
     if (stageEl && stageEl.isConnected) {
       const r = stageEl.getBoundingClientRect();
+      // Ignore mid-animation sliding containers; keep current toolbar position until settled
+      if (r.right < window.innerWidth * 0.45) return;
       if (r.width > 120 && r.height > 120) {
         const rightInset = Math.max(12, window.innerWidth - r.right + 12);
         const bottomInset = Math.max(12, window.innerHeight - r.bottom + 12);
@@ -808,8 +831,10 @@
       activeTargetEl.style.transition = '';
     }
 
+    const baseTransform = savedStyles.get(activeTargetEl)?.transform || '';
+    const basePrefix = baseTransform && baseTransform !== 'none' ? `${baseTransform} ` : '';
     const rotStr = rotation !== 0 ? ` rotate(${rotation}deg)` : '';
-    activeTargetEl.style.transform = `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) scale(${scale.toFixed(4)})${rotStr}`;
+    activeTargetEl.style.transform = `${basePrefix}translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) scale(${scale.toFixed(4)})${rotStr}`;
     activeTargetEl.style.cursor = scale > 1 ? (isDragging ? 'grabbing' : 'grab') : '';
     updateToolbar();
   }
@@ -968,7 +993,11 @@
     const bg = findBackgroundSibling(img);
     const layout = findMediaLayout(resolveTransformTarget(img, bg));
     toolbarHoverStage = layout.stageEl;
-    toolbarHoverBottomBar = layout.bottomBarEl;
+    if (layout.bottomBarEl) {
+      toolbarHoverBottomBar = layout.bottomBarEl;
+    } else if (toolbarHoverBottomBar && !toolbarHoverBottomBar.isConnected) {
+      toolbarHoverBottomBar = null;
+    }
     if (activeImg === img && activeTargetEl) {
       activeStageEl = layout.stageEl;
       activeBottomBarEl = layout.bottomBarEl;
