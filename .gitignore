@@ -1,0 +1,16 @@
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Packaged extensions & signing keys
+*.zip
+*.crx
+*.xpi
+*.pem
+
+# Editors & IDEs
+.idea/
+.vscode/
+*.swp
+*.swo

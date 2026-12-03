@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "X Photo Zoom & Full-Res",
+  "version": "1.2.0",
+  "description": "Zero-overhead lightbox image zoom & pan for X (x.com) with automatic name=orig full-resolution loading.",
+  "permissions": [
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "*://pbs.twimg.com/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "ruleset_orig_redirect",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://twitter.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
